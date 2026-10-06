@@ -29,18 +29,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Bring up on the first channel; we re-tune per channel below.
-    let backend = {
-        // M8: `open_monitor*` is deleted. Claim, then run the ONE plan with the role
-        // named at the call site — and keep the report instead of discarding it.
-        let d = Arc::new(LibUsbRtl88xxBackend::open()?);
-        d.bring_up_planned(
-            channels[0],
-            ndn_radio_drivers::Role::TransmitAndReceive,
-            ndn_radio_drivers::a81a_env_deviation(),
-            ndn_radio_drivers::ProofRequirement::BestAvailable,
-        )?;
-        d
-    };
+    // Direct open + `bring_up_planned`, not `open_radio`: the scan needs the inherent
+    // `measure_clm` and `set_channel_fast`, which `OpenRadio` does not expose.
+    let req = ndn_radio_drivers::BringUpRequest::from_env(channels[0]);
+    let backend = Arc::new(LibUsbRtl88xxBackend::open_pid_select(
+        0xa81a,
+        &ndn_radio_drivers::DeviceSelect::from_env(),
+    )?);
+    let (report, _guards) = backend.bring_up_planned(
+        req.channel,
+        req.role,
+        req.deviation.clone(),
+        req.proof.clone(),
+        req.witness.clone(),
+    )?;
+    println!("{}", report.render());
     let window_us = window_ms * 1000;
     // RADIO_FAST_HOP=1 uses set_channel_fast (RF-only retune) for same-BW hops.
     let fast = std::env::var("RADIO_FAST_HOP").is_ok();

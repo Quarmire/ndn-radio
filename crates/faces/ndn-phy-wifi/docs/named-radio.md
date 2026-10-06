@@ -87,7 +87,7 @@ let face = MonitorWifiFace::open_libusb_espnow(FaceId(1), /* channel */ 36)?.int
 
 Both `AfPacketBackend` and `LibUsbRtl88xxBackend` share the exact on-air ESP-NOW
 byte layout via `frame::build_dot11` / `frame::parse_dot11`. On 5 GHz inject at a
-basic OFDM rate (6 Mbps, `NDN_RADIO_TX_RATE=4`) — 1 Mbps DSSS does not exist on
+basic OFDM rate (6 Mbps: send with `TxIntent::ROBUST`) — 1 Mbps DSSS does not exist on
 5 GHz. See [`esp-now-c5-dual-band-2026-06-17.md`](esp-now-c5-dual-band-2026-06-17.md)
 for the C5 bring-up and the bidirectional 5 GHz on-air result.
 

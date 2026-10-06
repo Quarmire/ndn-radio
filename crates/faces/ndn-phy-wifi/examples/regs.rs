@@ -28,7 +28,6 @@
 #[cfg(feature = "libusb-backend")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use ndn_phy_wifi::{LibUsbRtl88xxBackend, REG_SYS_CFG};
-    use ndn_radio_drivers::bringup::{ProofRequirement, Role};
     use rusb::UsbContext;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,7 +89,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ── 2. Claim the backend and read identity — still no bring-up ───────────────────────────
-    let mut radio = match LibUsbRtl88xxBackend::open() {
+    // Direct open + `bring_up_planned`, not `open_radio`: this instrument reads identity before
+    // any bring-up and peeks/pokes registers, tones and endpoints through inherent methods
+    // `OpenRadio` does not expose.
+    let sel = ndn_radio_drivers::DeviceSelect::from_env();
+    let mut radio = match LibUsbRtl88xxBackend::open_pid_select(0xa81a, &sel) {
         Ok(r) => std::sync::Arc::new(r),
         Err(e) => {
             println!("\nbackend open failed: {e}");
@@ -132,11 +135,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ★ ONE call, the canonical `PLAN_A81A`. Every readback below is therefore a reading of the
     // SAME radio the shipped node runs — which is the only way a "golden vs ours" table means
     // anything at all.
+    let req = ndn_radio_drivers::BringUpRequest::from_env(chan);
     let (report, _guards) = radio.bring_up_planned(
-        chan,
-        Role::TransmitAndReceive,
-        ndn_radio_drivers::a81a_env_deviation(),
-        ProofRequirement::BestAvailable,
+        req.channel,
+        req.role,
+        req.deviation.clone(),
+        req.proof.clone(),
+        req.witness.clone(),
     )?;
     println!("\n{}", report.render());
 
@@ -235,7 +240,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // A continuous carrier so an SDR can confirm the PA radiates at all. The bring-up above
         // already configured RF and set the channel — this file no longer runs its own.
         let secs: u64 = val("--secs").and_then(|s| s.parse().ok()).unwrap_or(8);
-        match radio.single_tone(true) {
+        // NDN_TONE_GAIN=<hex RF gain index> (0 = max power) and NDN_TONE_1T (path A only, half
+        // the TX current) — brownout A/B knobs for USB-power-limited ports, read here.
+        let tone_gain = std::env::var("NDN_TONE_GAIN")
+            .ok()
+            .and_then(|s| u8::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        let tone_1t = std::env::var_os("NDN_TONE_1T").is_some();
+        match radio.single_tone(true, tone_gain, tone_1t) {
             Ok(()) => println!("single_tone ON — carrier {secs}s on ch{chan}"),
             Err(e) => println!("single_tone FAILED: {e}"),
         }
@@ -261,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::thread::sleep(std::time::Duration::from_secs(secs));
         let _ = radio.single_carrier(false);
-        let _ = radio.single_tone(false);
+        let _ = radio.single_tone(false, 0, false);
         println!("tone/carrier OFF");
     }
 

@@ -32,14 +32,10 @@ fn main() {
 #[cfg(feature = "libusb-backend")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::Arc;
-
     use bytes::Bytes;
     use ndn_phy_wifi::measure::frame_airtime_us;
-    use ndn_phy_wifi::{
-        ChannelBw, FrameIo, InjectFrame, LibUsbRtl88xxBackend, McsDescriptor, RadioControl,
-        TxIntent,
-    };
+    use ndn_phy_wifi::{InjectFrame, McsDescriptor, RadioControl, TxIntent};
+    use ndn_radio_hal::Bandwidth;
     use ndn_radio_cognition::{
         NameContext, PolicyConfig, RadioCapability, RadioId, TxParams, WifiRate, prefix_hash,
     };
@@ -66,20 +62,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let want = |a: &str| only.as_deref().is_none_or(|o| o == a);
 
     let radio = RadioId(0);
-    let backend = {
-        // M8: `open_monitor*` is deleted. Claim, then run the ONE plan with the role
-        // named at the call site — and keep the report instead of discarding it.
-        let d = Arc::new(LibUsbRtl88xxBackend::open()?);
-        d.bring_up_planned(
-            ch,
-            ndn_radio_drivers::Role::TransmitAndReceive,
-            ndn_radio_drivers::a81a_env_deviation(),
-            ndn_radio_drivers::ProofRequirement::BestAvailable,
-        )?;
-        d
-    };
-    backend.set_channel(ch, ChannelBw::Bw80)?; // 80 MHz VHT, matching the template
-    backend.set_tx_power(ndn_radio_hal::PowerRequest::index(txpwr as u8))?;
+    // The one door: `open_radio` claims the a81a, runs `PLAN_A81A`, starts the RX pump and returns
+    // the data plane (`io`) and the knobs the control plane actuates.
+    let opened = ndn_radio_drivers::open_radio(
+        0xa81a,
+        &ndn_radio_drivers::DeviceSelect::from_env(),
+        &ndn_radio_drivers::BringUpRequest::from_env(ch),
+    )?;
+    println!("{}", opened.report.render());
+    let io = opened.io.clone();
+    let knobs = opened
+        .knobs
+        .clone()
+        .ok_or("the RTL8812EU arm of open_radio returned no knobs")?;
+    knobs.set_channel(ch, Bandwidth::Bw80)?; // 80 MHz VHT, matching the template
+    knobs.set_tx_power(ndn_radio_hal::PowerRequest::index(txpwr as u8))?;
 
     // Build the control plane and bind its actuator to this backend.
     let mut control = match mode.as_str() {
@@ -92,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ndn_phy_wifi::FaceId(0),
         RadioCapability::wifi_monitor_5ghz(vec![ch]),
     );
-    let _cell = control.libusb_actuator(radio, backend.clone());
+    let _cell = control.libusb_actuator(radio, knobs.clone());
     let px = prefix_hash(&[b"airtime-ab"]);
     control.set_active(vec![NameContext::new(px)]);
     control.observe_rx(radio, 1, Some(rssi), 0); // synthetic link for the adaptive arm
@@ -146,15 +143,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let p = template(mcs);
         let d = desc(&p);
-        backend.set_channel(ch, ChannelBw::Bw80)?;
+        knobs.set_channel(ch, Bandwidth::Bw80)?;
         let mut airtime = 0.0f64;
         for seq in 0..frames {
-            backend
-                .inject_at(
-                    InjectFrame::broadcast(mk_payload(arm, seq), TxIntent::CONSERVATIVE),
-                    d,
-                )
-                .await?;
+            io.inject_at(
+                InjectFrame::broadcast(mk_payload(arm, seq), TxIntent::CONSERVATIVE),
+                d,
+            )
+            .await?;
             airtime += frame_airtime_us(&p, payload) as f64;
         }
         println!(
@@ -177,12 +173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|pl| pl.allocations.first())
                 .map(|a| a.params)
                 .unwrap_or_else(|| template(5));
-            backend
-                .inject_at(
-                    InjectFrame::broadcast(mk_payload(3, seq), TxIntent::CONSERVATIVE),
-                    desc(&p),
-                )
-                .await?;
+            io.inject_at(
+                InjectFrame::broadcast(mk_payload(3, seq), TxIntent::CONSERVATIVE),
+                desc(&p),
+            )
+            .await?;
             airtime += frame_airtime_us(&p, payload) as f64;
             mcs_sum += p.mcs().unwrap_or(0) as u64;
         }

@@ -269,8 +269,8 @@ fn build_rtl8822e(rid: RadioId, spec: &RadioSpec) -> Result<Option<RadioBearer>,
     // four, and a bearer whose regime is on the record. That is a real behaviour change on a
     // deployed node; it is written out in `open_radio`'s own doc comment.
     //
-    // Target `0bda:a81a` (RTL8812EU / 8822E-halmac) specifically — an 8812AU is also in
-    // `RTL88XX_PIDS`, so a plain `open()` can claim the wrong Realtek device.
+    // Target `0bda:a81a` (RTL8812EU / 8822E-halmac) by product id; `open_radio` is the only
+    // opener for it.
     let mut req = BringUpRequest::from_env(ch);
     if let Some(p) = spec.tx_power {
         // The spec's `tx-power=` now rides INTO the open, so the applied value lands in the

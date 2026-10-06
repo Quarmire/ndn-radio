@@ -242,15 +242,10 @@ mod imp {
                     .strip_prefix(':')
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(6);
-                let b = std::sync::Arc::new(
-                    ndn_phy_wifi::Rtl8812auBackend::open()?.with_format(FrameFormat::default()),
-                );
-                eprintln!("bringing up RTL8812AU pid={:#06x} on ch{ch} …", b.pid());
-                // ★ **M8: the hand-rolled ladder is deleted.** It was a copy of the 8812au bring-up with no
-                // stated reason to differ, and it is now `PLAN_8812AU_MONITOR` — the same fourteen rungs in
-                // the same order, transcribed verbatim in M7, that the shipped node runs. The two cannot
-                // diverge again without `plan_digest` changing, which is the whole of this milestone: sixteen
-                // private copies of one sequence were how a ~20 dB power regime became invisible.
+                eprintln!("bringing up RTL8812AU on ch{ch} …");
+                // ★ `open_radio` is the one opener for this part (`ndn-radio-drivers/docs/radios.md`):
+                // it claims the dongle and runs `PLAN_8812AU_MONITOR`, the same plan the shipped node
+                // runs, so this example cannot diverge from it without `plan_digest` changing.
                 //
                 // ⚠ **The RAW regime is PRESERVED, deliberately.** This example has always run
                 // `set_tx_power` with no `load_tx_power_info` before it, i.e. on the raw chip TXAGC axis
@@ -259,24 +254,21 @@ mod imp {
                 // `Ceiling` here would silently invalidate every number this file has ever produced by moving
                 // the transmitter instead of the measurement. `PowerRequest::Raw` needs
                 // `NDN_RF_UNRESTRICTED="<operator>:<reason>"` and prints those words in the run's own output.
-                let (report, _guards) = b.bring_up_planned(
-                    ch,
-                    ndn_radio_drivers::Role::TransmitAndReceive,
-                    ndn_radio_drivers::PowerRequest::raw_from_env(0x3f)?,
-                    None,
-                    ndn_radio_drivers::ProofRequirement::BestAvailable,
+                //
+                // Pump depth 1: one bulk-IN read always in flight, so a back-to-back burst is not lost
+                // between `recv_frame` calls, and no reordering (several readers on one endpoint race).
+                let mut req = ndn_phy_wifi::BringUpRequest::new(ch)
+                    .with_power(ndn_radio_drivers::PowerRequest::raw_from_env(0x3f)?)
+                    .with_format(FrameFormat::default());
+                req.pump = ndn_radio_drivers::PumpPolicy::Start(1);
+                let radio = ndn_phy_wifi::open_radio(
+                    ndn_phy_wifi::RTL8812AU_PID,
+                    &ndn_phy_wifi::DeviceSelect::from_env(),
+                    &req,
                 )?;
-                println!("{}", report.render());
-                // Keep a bulk-IN read ALWAYS in flight. Without this the 8812AU reads
-                // once per `recv_frame` call, so between calls — while the face parses,
-                // reassembles, and the app works — nothing is draining the dongle's RX
-                // FIFO and a back-to-back burst is simply lost. That hurts exactly in
-                // proportion to fragments per object, which is what the MTU sweep
-                // showed. Depth 1: one continuous reader, so no gap and no reordering
-                // (several threads on one endpoint would race and interleave).
-                b.spawn_rx_pump(1);
+                println!("{}", radio.report.render());
                 eprintln!("✓ 8812AU up on ch{ch}, RX pump running");
-                b
+                radio.io
             } else {
                 Arc::new(AfPacketBackend::new(&iface, FrameFormat::default())?)
             };

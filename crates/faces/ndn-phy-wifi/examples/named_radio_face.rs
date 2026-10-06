@@ -37,21 +37,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(7);
 
-    // One call: find the dongle, run the full monitor-mode bring-up (power,
-    // firmware, MAC, BB/RF + calibration, and the BB transmit datapath), and
-    // hand back a TX/RX-ready backend.
-    let backend = {
-        // M8: `open_monitor*` is deleted. Claim, then run the ONE plan with the role
-        // named at the call site — and keep the report instead of discarding it.
-        let d = Arc::new(LibUsbRtl88xxBackend::open()?);
-        d.bring_up_planned(
-            channel,
-            ndn_radio_drivers::Role::TransmitAndReceive,
-            ndn_radio_drivers::a81a_env_deviation(),
-            ndn_radio_drivers::ProofRequirement::BestAvailable,
-        )?;
-        d
-    };
+    // Claim the a81a and run the one plan (`PLAN_A81A`). Direct open + `bring_up_planned`, not
+    // `open_radio`: the experiments below use inherent methods `OpenRadio` does not expose
+    // (`force_max_tx_gain`, raw 0x1c90/0x3a00 TXAGC writes, `read32`, `set_edcca_threshold`).
+    let req = ndn_radio_drivers::BringUpRequest::from_env(channel);
+    let backend = Arc::new(LibUsbRtl88xxBackend::open_pid_select(
+        0xa81a,
+        &ndn_radio_drivers::DeviceSelect::from_env(),
+    )?);
+    let (report, _guards) = backend.bring_up_planned(
+        req.channel,
+        req.role,
+        req.deviation.clone(),
+        req.proof.clone(),
+        req.witness.clone(),
+    )?;
+    println!("{}", report.render());
     // Self-maintaining link: the DM watchdog (thermal TX-power tracking + RX
     // DIG) ticks every 2 s on its own thread for the backend's lifetime.
     let _watchdog = backend.spawn_watchdog();

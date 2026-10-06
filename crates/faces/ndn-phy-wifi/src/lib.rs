@@ -567,10 +567,8 @@ impl WifiPhy {
     /// face on a host without a kernel monitor driver (macOS, etc.). Pair with
     /// [`into_face`](Self::into_face) to mount it on the engine.
     ///
-    /// ★ **M8**: this is `open_radio(0xa81a, …)`, not `open_monitor(channel)`. The old opener
-    /// claimed the FIRST Realtek on the bus — an 8812AU shares `RTL88XX_PIDS` and would be
-    /// claimed by mistake — and discarded the bring-up report. This names the part, honours
-    /// `NDN_USB_ADDR`/`NDN_USB_INDEX`, and starts the RX pump the old path did not.
+    /// ★ **M8**: this is `open_radio(0xa81a, …)`. It names the part, honours
+    /// `NDN_USB_ADDR`/`NDN_USB_INDEX`, starts the RX pump and keeps the bring-up report.
     #[cfg(feature = "libusb-backend")]
     pub fn open_libusb(id: FaceId, channel: u8) -> Result<Self, FaceError> {
         let open = ndn_radio_drivers::open_radio(
@@ -587,7 +585,7 @@ impl WifiPhy {
     /// 250-B [`ESPNOW_MTU`]. For a **dual-band ESP32-C5** the dongle injects on a 5 GHz channel
     /// (e.g. 36 or 161) and the C5 listens there in `BandMode::_5G` — the path the 2.4 GHz-only
     /// ESP32-S3 could never close, since these wfb dongles only inject on 5 GHz. Inject at a basic
-    /// rate the peer decodes: 6 Mbps OFDM on 5 GHz (`NDN_RADIO_TX_RATE=4`; 1 Mbps DSSS does not
+    /// rate the peer decodes: 6 Mbps OFDM on 5 GHz (send with `TxIntent::ROBUST`; 1 Mbps DSSS does not
     /// exist on 5 GHz).
     ///
     /// ★ **M8**: the ESP-NOW format now travels on the `BringUpRequest`, so the format the radio
