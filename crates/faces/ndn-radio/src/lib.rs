@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ndn_transport::{FaceError, FaceId, FaceKind, LinkType, Transport};
+use ndn_transport::{FaceError, FaceId, FaceKind, LinkType, SideClass, SideRefused, Transport};
 use smallvec::SmallVec;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -101,6 +101,14 @@ pub trait WirelessPhy: Send + Sync + 'static {
     /// overrides to actuate it. Empty ⇒ floor.
     fn set_relevance_prefixes(&self, _prefixes: &[Vec<u8>]) -> Result<(), FaceError> {
         Ok(())
+    }
+
+    /// Whether this phy can carry a **side frame** (`ndn_transport::side`: a frame whose first
+    /// octet is `SIDE_MARKER`, not an NDN packet) unchanged. Default `true`: a phy that sends what it
+    /// is given as one frame does. A phy whose framing rewrites or parses what it sends (NDNts BLE
+    /// framing reads a packet as TLV) overrides to `false`; `Radio` then refuses side frames.
+    fn carries_side(&self) -> bool {
+        true
     }
 }
 
@@ -231,6 +239,11 @@ impl<T: Transport + Send + Sync + 'static> WirelessPhy for TransportPhy<T> {
     }
     async fn recv(&self) -> Result<Bytes, FaceError> {
         self.inner.recv_bytes().await
+    }
+    /// The inner transport's answer: a transport that carries no side frame reports a
+    /// `side_frame_max` of 0.
+    fn carries_side(&self) -> bool {
+        self.inner.side_frame_max() > 0
     }
     fn max_rx_mcs(&self) -> Option<u8> {
         self.max_mcs
@@ -607,6 +620,50 @@ impl Transport for Radio {
     /// **No single face MTU** — fragmentation is phy-native, below phy selection.
     fn send_mtu(&self) -> Option<usize> {
         None
+    }
+
+    /// A side frame is never fragmented, by the phy or by anyone: it must fit
+    /// the **smallest** phy MTU, because the face may send it on any phy (the
+    /// default policy sends it on all of them) and a lost fragment would cost
+    /// the whole frame. With no phys nothing fits.
+    fn side_frame_max(&self) -> usize {
+        if self.phys.iter().any(|p| !p.carries_side()) {
+            return 0;
+        }
+        self.phys.iter().map(|p| p.mtu()).min().unwrap_or(0)
+    }
+
+    /// Sent on the phys the policy picks for this frame, as `send_bytes` would (macrodiversity
+    /// included), with two refusals `send_bytes` has no need of: a frame is `NotCarried` when
+    /// the policy picks no phy or when any phy it picks cannot carry a side frame (a frame that
+    /// reached only some of its phys is not a frame sent), and `TooLarge` over the smallest
+    /// picked phy's MTU (the default `send_side` checks `send_mtu`, which this face does not have).
+    async fn send_side(&self, frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
+        let sel = self.policy.select(&frame, &self.phys);
+        let picked: SmallVec<[&Arc<dyn WirelessPhy>; 2]> =
+            sel.iter().filter_map(|&i| self.phys.get(i)).collect();
+        if picked.is_empty() || picked.iter().any(|p| !p.carries_side()) {
+            return Err(SideRefused::NotCarried);
+        }
+        let max = picked.iter().map(|p| p.mtu()).min().unwrap_or(0);
+        if frame.len() > max {
+            return Err(SideRefused::TooLarge {
+                size: frame.len(),
+                max,
+            });
+        }
+        self.tx_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut last_err = None;
+        for phy in picked {
+            if let Err(e) = phy.send(frame.clone()).await {
+                last_err = Some(e);
+            }
+        }
+        match last_err {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {

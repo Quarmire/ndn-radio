@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use tokio::sync::Mutex;
 
-use ndn_transport::{FaceError, Transport};
+use ndn_transport::{FaceError, SideClass, SideRefused, Transport};
 
 use crate::cope::{
     CodedFrame, CopeCoder, CopeWire, FrameId, NativeFrame, NeighborId, decode, decode_wire,
@@ -228,6 +228,15 @@ impl<T: Transport> Transport for CopeMemberFace<T> {
         self.link.enqueue(self.neighbor, pkt).await;
         Ok(())
     }
+    /// A side frame is not a native NDN packet to enqueue for coding: the COPE
+    /// layer would tag it, hold it as side information and may XOR it with other
+    /// frames, and a recovered copy is not guaranteed to be delivered. Refused.
+    async fn send_side(&self, _frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
+        Err(SideRefused::NotCarried)
+    }
+    fn side_frame_max(&self) -> usize {
+        0
+    }
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         if self.recv_via_link {
             self.link.recv_native().await.map(|(_id, payload)| payload)
@@ -259,6 +268,14 @@ impl<T: Transport> Transport for CopeIngressFace<T> {
     }
     async fn send_bytes(&self, _pkt: Bytes) -> Result<(), FaceError> {
         Ok(()) // ingress-only
+    }
+    /// Ingress-only: `send_bytes` discards, so a side frame must not be reported
+    /// as sent.
+    async fn send_side(&self, _frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
+        Err(SideRefused::NotCarried)
+    }
+    fn side_frame_max(&self) -> usize {
+        0
     }
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         self.link.recv_native().await.map(|(_id, payload)| payload)
@@ -498,5 +515,33 @@ mod tests {
                 count: 2
             }
         );
+    }
+
+    /// Neither COPE face carries a side frame, and nothing reaches the bus.
+    #[tokio::test]
+    async fn cope_faces_carry_no_side_frame() {
+        use ndn_transport::SIDE_MARKER;
+        let mut eps = BroadcastBus::with_endpoints(2);
+        let peer = eps.remove(1);
+        let near = eps.remove(0);
+        let link = Arc::new(CopeBroadcastLink::new(ALICE, near));
+        let member = CopeMemberFace::send_only(BOB, Arc::clone(&link));
+        let ingress = CopeIngressFace::new(FaceId(9), Arc::clone(&link));
+        let frame = Bytes::from_static(&[SIDE_MARKER, 0x20, 1, 2, 3]);
+        for class in [SideClass::Datagram, SideClass::Stream] {
+            assert_eq!(
+                member.send_side(frame.clone(), class).await,
+                Err(SideRefused::NotCarried)
+            );
+            assert_eq!(
+                ingress.send_side(frame.clone(), class).await,
+                Err(SideRefused::NotCarried)
+            );
+        }
+        assert_eq!(member.side_frame_max(), 0);
+        assert_eq!(ingress.side_frame_max(), 0);
+        // Nothing was enqueued for coding, so a flush sends nothing.
+        assert_eq!(link.flush().await.unwrap(), (0, 0));
+        assert!(peer.rx.lock().await.try_recv().is_err());
     }
 }

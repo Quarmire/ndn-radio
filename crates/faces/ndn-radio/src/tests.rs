@@ -642,3 +642,53 @@ async fn capability_is_auto_derived_and_prefixes_actuate_the_gate() {
     // The consumable rate hint: with a peer we haven't heard, None (rate decider keeps its choice).
     assert_eq!(face.link_rate_hint(0), None);
 }
+
+/// A side frame (first octet `SIDE_MARKER`) is not an NDN packet and is never fragmented: it crosses the
+/// face byte-identical when it fits the smallest phy MTU (`side_frame_max`) and is refused `TooLarge`,
+/// with nothing on any bus, when it does not.
+#[tokio::test]
+async fn a_side_frame_fits_the_smallest_phy_or_is_refused() {
+    use ndn_transport::{SIDE_MARKER, SideClass, SideRefused};
+
+    let wifi = LoopbackBus::new();
+    let ble = LoopbackBus::new();
+    let a = Radio::broadcast(
+        FaceId(1),
+        vec![
+            LoopbackBearer::new(&wifi, 2000, PhyKind::Wifi, 1),
+            LoopbackBearer::new(&ble, 200, PhyKind::Ble, 3),
+        ],
+    );
+    let b = Radio::broadcast(
+        FaceId(2),
+        vec![
+            LoopbackBearer::new(&wifi, 2000, PhyKind::Wifi, 1),
+            LoopbackBearer::new(&ble, 200, PhyKind::Ble, 3),
+        ],
+    );
+    assert_eq!(a.side_frame_max(), 200, "the smallest phy MTU");
+
+    let mut fits = vec![0x5A; 200];
+    fits[0] = SIDE_MARKER;
+    let fits = Bytes::from(fits);
+    a.send_side(fits.clone(), SideClass::Datagram)
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(1), b.recv_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, fits, "a marked frame arrives byte-identical");
+
+    let mut over = vec![0x5A; 201];
+    over[0] = SIDE_MARKER;
+    assert_eq!(
+        a.send_side(Bytes::from(over), SideClass::Stream).await,
+        Err(SideRefused::TooLarge {
+            size: 201,
+            max: 200
+        })
+    );
+    let none = tokio::time::timeout(std::time::Duration::from_millis(200), b.recv_bytes()).await;
+    assert!(none.is_err(), "a refused frame reaches no phy");
+}

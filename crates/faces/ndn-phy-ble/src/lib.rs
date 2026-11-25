@@ -312,6 +312,35 @@ impl Transport for BlePhy {
         }
     }
 
+    /// NDNLPv2 framing sends one advert per call as is, so a side frame that
+    /// fits the advert goes out unchanged. NDNts framing cannot carry one: the
+    /// peer's reassembler reads a leading octet as a fragment header and the rest
+    /// as TLV. A side frame is never fragmented.
+    async fn send_side(
+        &self,
+        frame: Bytes,
+        _class: ndn_transport::SideClass,
+    ) -> Result<(), ndn_transport::SideRefused> {
+        let max = ndn_transport::Transport::side_frame_max(self);
+        if matches!(self.framing, BleFraming::Ndnts) {
+            return Err(ndn_transport::SideRefused::NotCarried);
+        }
+        if frame.len() > max {
+            return Err(ndn_transport::SideRefused::TooLarge {
+                size: frame.len(),
+                max,
+            });
+        }
+        self.send_bytes(frame).await.map_err(Into::into)
+    }
+
+    fn side_frame_max(&self) -> usize {
+        match self.framing {
+            BleFraming::Ndnlpv2 => self.mtu,
+            BleFraming::Ndnts => 0,
+        }
+    }
+
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         self.recv_bytes_with_addr().await.map(|(b, _)| b)
     }
@@ -502,5 +531,91 @@ mod tests {
             got, pkt,
             "NDNts framing must reassemble a large packet across legacy-sized adverts"
         );
+    }
+
+    /// A side frame crosses an NDNLPv2 BLE face unchanged when it fits one advert
+    /// and is refused over it; an NDNts face carries none and sends nothing.
+    #[tokio::test]
+    async fn a_side_frame_needs_ndnlpv2_framing_and_one_advert() {
+        use ndn_transport::{SIDE_MARKER, SideClass, SideRefused};
+        let bus = LoopbackAdvBus::new();
+        let tx = BlePhy::new(FaceId(1), Arc::new(bus.endpoint(1, ADDR_A, -50)));
+        let rx = BlePhy::new(FaceId(2), Arc::new(bus.endpoint(2, ADDR_B, -55)));
+
+        let mut fits = vec![0x42; tx.side_frame_max()];
+        fits[0] = SIDE_MARKER;
+        let fits = Bytes::from(fits);
+        tx.send_side(fits.clone(), SideClass::Datagram)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(300), rx.recv_bytes())
+            .await
+            .expect("rx hears the advert")
+            .unwrap();
+        assert_eq!(got, fits, "a marked frame arrives byte-identical");
+
+        let over = Bytes::from(vec![SIDE_MARKER; tx.side_frame_max() + 1]);
+        assert!(matches!(
+            tx.send_side(over, SideClass::Datagram).await,
+            Err(SideRefused::TooLarge { .. })
+        ));
+
+        let ts = BlePhy::new(FaceId(3), Arc::new(bus.endpoint(3, ADDR_A, -50))).ndnts_framing();
+        assert_eq!(ts.side_frame_max(), 0);
+        assert_eq!(
+            ts.send_side(Bytes::from_static(&[SIDE_MARKER, 1]), SideClass::Datagram)
+                .await,
+            Err(SideRefused::NotCarried)
+        );
+        let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
+        assert!(none.is_err(), "the refused frame was not advertised");
+    }
+
+    /// A `Radio` carries a side frame over NDNLPv2 BLE phys and refuses it, fail
+    /// closed, as soon as a phy it would send on is NDNts-framed (which would
+    /// read the frame as TLV): `NotCarried`, `side_frame_max` 0, nothing sent.
+    #[tokio::test]
+    async fn a_radio_refuses_side_frames_over_an_ndnts_ble_phy() {
+        use ndn_radio::{PhyKind, Radio, TransportPhy, WirelessPhy};
+        use ndn_transport::{SIDE_MARKER, SideClass, SideRefused};
+
+        let bus = LoopbackAdvBus::new();
+        let phy = |id: u64, addr: [u8; 6], ndnts: bool| -> Arc<dyn WirelessPhy> {
+            let ble = BlePhy::new(FaceId(id), Arc::new(bus.endpoint(id, addr, -50)));
+            let ble = if ndnts { ble.ndnts_framing() } else { ble };
+            Arc::new(TransportPhy::new(ble, PhyKind::Ble, 3))
+        };
+        assert!(phy(1, ADDR_A, false).carries_side());
+        assert!(!phy(2, ADDR_A, true).carries_side());
+
+        let rx = BlePhy::new(FaceId(9), Arc::new(bus.endpoint(9, ADDR_B, -55)));
+
+        // NDNLPv2 only: carried, byte-identical.
+        let lpv2 = Radio::broadcast(FaceId(10), vec![phy(3, ADDR_A, false)]);
+        let mut frame = vec![0x24; lpv2.side_frame_max()];
+        assert!(!frame.is_empty());
+        frame[0] = SIDE_MARKER;
+        let frame = Bytes::from(frame);
+        lpv2.send_side(frame.clone(), SideClass::Datagram)
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(300), rx.recv_bytes())
+            .await
+            .expect("rx hears the advert")
+            .unwrap();
+        assert_eq!(got, frame);
+
+        // One NDNts phy among the phys the policy picks: refused, nothing sent.
+        let mixed = Radio::broadcast(
+            FaceId(11),
+            vec![phy(4, ADDR_A, false), phy(5, ADDR_A, true)],
+        );
+        assert_eq!(mixed.side_frame_max(), 0);
+        assert_eq!(
+            mixed.send_side(frame, SideClass::Stream).await,
+            Err(SideRefused::NotCarried)
+        );
+        let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
+        assert!(none.is_err(), "no phy sent a refused frame");
     }
 }

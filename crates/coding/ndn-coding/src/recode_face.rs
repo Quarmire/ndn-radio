@@ -31,7 +31,9 @@ use ndn_packet::{Data, Interest, Name};
 use ndn_security::{
     Ed25519Verifier, Signer, TrustSchema, ValidationResult, Validator, VerifyOutcome,
 };
-use ndn_transport::{FaceError, FaceId, FaceKind, FacePersistency, Transport};
+use ndn_transport::{
+    FaceError, FaceId, FaceKind, FacePersistency, SideClass, SideRefused, Transport,
+};
 
 use crate::recode::{
     CodedMetadata, CodingVector, GenerationBuffer, GenerationDescriptor, RecodePolicy, RecodeToken,
@@ -314,6 +316,16 @@ impl Transport for RecoderFace {
             warn!("RecoderFace: pipeline receiver dropped before Data could be injected");
         }
         Ok(())
+    }
+
+    /// A side frame is no Interest for a coded request; the face would drop it
+    /// and say nothing. Refused instead.
+    async fn send_side(&self, _frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
+        Err(SideRefused::NotCarried)
+    }
+
+    fn side_frame_max(&self) -> usize {
+        0
     }
 }
 
@@ -876,5 +888,18 @@ mod tests {
             &[9u8; 32],
             &recoder_pk
         ));
+    }
+
+    #[tokio::test]
+    async fn the_recoder_face_carries_no_side_frame() {
+        let face = RecoderFace::new(FaceId(3), Arc::new(RecoderState::new()), None);
+        let frame = Bytes::from_static(&[ndn_transport::SIDE_MARKER, 0x20, 1, 2]);
+        for class in [SideClass::Datagram, SideClass::Stream] {
+            assert_eq!(
+                face.send_side(frame.clone(), class).await,
+                Err(SideRefused::NotCarried)
+            );
+        }
+        assert_eq!(face.side_frame_max(), 0);
     }
 }
