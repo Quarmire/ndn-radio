@@ -97,7 +97,8 @@ use ndn_coding::link_fec_bridge::GenerationSink;
 use ndn_radio_cognition::TxParams;
 use ndn_signals_core::SignalStore;
 use ndn_transport::{
-    Face, FaceAddr, FaceKind, FacePersistency, LinkType, MtuError, PersistencyError, Transport,
+    Face, FaceAddr, FaceKind, FacePersistency, LinkType, MtuError, PersistencyError, SideClass,
+    SideRefused, Transport,
 };
 use std::sync::Mutex;
 
@@ -654,6 +655,19 @@ impl WifiPhy {
         self.map(|m| m.with_mtu(mtu))
     }
 
+    /// Bound the side queue behind `forward_side` (default 64 frames and 128 KiB).
+    pub fn with_side_limits(self, limits: ndn_radio::SideLimits) -> Self {
+        self.map(|m| m.with_side_limits(limits))
+    }
+
+    /// What the side queue holds and has done (all zero before the face has started).
+    pub fn side_stats(&self) -> ndn_radio::SideStats {
+        self.running
+            .get()
+            .map(|medium| medium.side_stats())
+            .unwrap_or_default()
+    }
+
     /// Publish each captured frame's RSSI/rate to `sink`, keyed by this face id, so the cognitive
     /// control loop's `SignalView` sees live per-radio link quality.
     pub fn with_signal_sink(self, sink: Arc<dyn SignalStore<FaceId> + Send + Sync>) -> Self {
@@ -710,6 +724,24 @@ impl Transport for WifiPhy {
         self.mtu.load(Ordering::Relaxed)
     }
 
+    /// The non-blocking side send, on the face's running medium (see
+    /// [`RunningMedium`](crate::RunningMedium)'s `forward_side`). The refusals that need no medium
+    /// (the stream class, an unmarked frame, one over the MTU) come first. The medium is built when the
+    /// forwarder first reads from the face, so a face nobody has read from yet refuses with `Io` and
+    /// says so: the forwarder reads a face as it takes it, and a frame refused in that gap is a
+    /// datagram lost, as to any full queue.
+    fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        ndn_radio::check_side(&frame, class, self.side_frame_max())?;
+        match self.running.get() {
+            Some(medium) => medium.forward_side(frame, class),
+            None => Err(SideRefused::Io(
+                "this face has not started: it builds its radio medium when the forwarder first \
+                 reads from it; mount the face before forwarding side frames to it"
+                    .into(),
+            )),
+        }
+    }
+
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
         self.running().await.send_bytes(wire).await
     }
@@ -739,6 +771,9 @@ fn now_ms() -> u32 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
+
+#[cfg(test)]
+mod side_tests;
 
 #[cfg(test)]
 mod tests {

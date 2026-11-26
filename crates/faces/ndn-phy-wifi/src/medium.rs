@@ -51,13 +51,16 @@ use ndn_coding::link_fec_bridge::LinkFecBridge;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 
+use ndn_radio::{SideLane, SideLimits, check_side};
+
 use crate::RadioControl;
 use ndn_radio_cognition::ephemeral_id::{ClassCommitmentWatch, IdDeconfliction};
 use ndn_radio_cognition::{NameContext, RadioActuators, RadioAllocation, RadioError};
 use ndn_signals_core::{LinkSignals, NodeSignals, SignalStore, SignalView};
 use ndn_transport::link_service::{LinkServiceFeature, LpLinkService};
 use ndn_transport::{
-    Face, FaceAddr, FaceKind, FacePersistency, LinkType, MtuError, PersistencyError, Transport,
+    Face, FaceAddr, FaceKind, FacePersistency, LinkType, MtuError, PersistencyError, SideClass,
+    SideRefused, Transport,
 };
 
 use crate::{
@@ -839,6 +842,8 @@ pub struct RadioMediumFace {
     /// override with real aggregation. This was the one genuinely one-sided feature in #82 —
     /// `WifiPhy` had it and the medium did not.
     amsdu: Option<AmsduCfg>,
+    /// The bounds of the side queue behind `forward_side`.
+    side_limits: SideLimits,
 }
 
 /// A-MSDU bundling parameters for the medium: flush after `max_msdus` frames or `window`, whichever
@@ -996,6 +1001,7 @@ impl RadioMediumFace {
             group_table: None,
             amsdu: None,
             rate: None,
+            side_limits: SideLimits::default(),
         }
     }
 
@@ -1143,6 +1149,12 @@ impl RadioMediumFace {
     /// Override the injected-frame payload budget (defaults to [`MONITOR_MTU`]).
     pub fn with_mtu(mut self, mtu: usize) -> Self {
         self.mtu = mtu;
+        self
+    }
+
+    /// Bound the side queue behind `forward_side` (default 64 frames and 128 KiB).
+    pub fn with_side_limits(mut self, limits: SideLimits) -> Self {
+        self.side_limits = limits;
         self
     }
 
@@ -1617,7 +1629,10 @@ impl TxBearer {
 pub struct RunningMedium {
     id: FaceId,
     mtu: usize,
-    tx: Vec<TxBearer>,
+    tx: Arc<Vec<TxBearer>>,
+    /// The bounded queue and writer behind `forward_side`, and the send gate NDN packets take their
+    /// turn at. Its writer starts on the first `forward_side`.
+    lane: SideLane,
     rx: AsyncMutex<mpsc::UnboundedReceiver<(Bytes, Option<FaceAddr>, u16)>>,
     tasks: Vec<JoinHandle<()>>,
     gate_counts: Arc<GateCounts>,
@@ -1648,6 +1663,11 @@ impl RunningMedium {
     /// signature of a caller using the control path for data.
     pub fn gate_counts(&self) -> &GateCounts {
         &self.gate_counts
+    }
+
+    /// What the side queue behind `forward_side` holds and has done.
+    pub fn side_stats(&self) -> ndn_radio::SideStats {
+        self.lane.stats()
     }
 
     /// This node's **current §2 source nonce** (rotates every `NONCE_ROTATION_MS`, fresh per
@@ -1711,7 +1731,7 @@ impl RunningMedium {
     pub async fn send_robust(&self, wire: Bytes) -> Result<(), FaceError> {
         let mut sent = false;
         let mut last_err = None;
-        for b in &self.tx {
+        for b in self.tx.iter() {
             match b
                 .inject_with_intent(wire.clone(), TxIntent::ROBUST, true)
                 .await
@@ -1740,6 +1760,7 @@ impl RunningMedium {
             legacy_gate,
             amsdu,
             rate,
+            side_limits,
         } = cfg;
 
         let (tx_chan, rx_chan) = mpsc::unbounded_channel();
@@ -2169,7 +2190,8 @@ impl RunningMedium {
         Self {
             id,
             mtu,
-            tx,
+            tx: Arc::new(tx),
+            lane: SideLane::new(side_limits),
             rx: AsyncMutex::new(rx_chan),
             tasks,
             gate_counts,
@@ -2211,23 +2233,32 @@ impl Transport for RunningMedium {
     }
 
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
-        // Fan out: inject the (already LP-framed) frame on every bearer at its own
-        // decided rate. On a broadcast medium this replication is diversity; one
-        // bearer collapses to the single-radio path. Succeed if any radio accepted
-        // the frame; surface the last error only if all failed.
-        let mut sent = false;
-        let mut last_err = None;
-        for b in &self.tx {
-            match b.inject(wire.clone()).await {
-                Ok(()) => sent = true,
-                Err(e) => last_err = Some(e),
-            }
+        // One injection at a time on the radios, taking turns with the side writer (`SideLane`).
+        self.lane.direct(inject_all(&self.tx, wire)).await
+    }
+
+    /// A channel frame is one injected frame, never fragmented: the radio's own MTU (2,272
+    /// monitor, 1,450 legacy, 250 ESP-NOW). It goes out as any frame does, through
+    /// `inject_all` (so over every bearer, and under FEC and A-MSDU bundling if the face has them).
+    fn side_frame_max(&self) -> usize {
+        self.mtu
+    }
+
+    /// The non-blocking side send: the frame is queued for this face's writer task. Refusals are
+    /// `check_side`'s (the stream class is `NotCarried`: a radio has no stream), then `Full` when
+    /// the queue (64 frames, 128 KiB unless `RadioMediumFace::with_side_limits` says otherwise) has
+    /// no room. NDN packets are not queued behind side frames; see `ndn_radio::SideLane` for the rule.
+    /// The writer starts on the first call and stops with the face.
+    fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        check_side(&frame, class, self.side_frame_max())?;
+        if !self.lane.is_started() {
+            let tx = Arc::clone(&self.tx);
+            self.lane.start(move |frame| {
+                let tx = Arc::clone(&tx);
+                async move { inject_all(&tx, frame).await }
+            })?;
         }
-        if sent {
-            Ok(())
-        } else {
-            Err(last_err.unwrap_or(FaceError::Closed))
-        }
+        SideLane::try_push_all(&[&self.lane], &frame)
     }
 
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
@@ -2254,6 +2285,25 @@ impl Transport for RunningMedium {
 
     fn set_persistency(&self, _persistency: FacePersistency) -> Result<(), PersistencyError> {
         Err(PersistencyError::Immutable)
+    }
+}
+
+/// Inject `wire` on every bearer at its own decided rate. On a broadcast medium this replication is
+/// diversity; one bearer collapses to the single-radio path. Succeeds if any radio accepted the frame;
+/// surfaces the last error only if all failed.
+async fn inject_all(tx: &[TxBearer], wire: Bytes) -> Result<(), FaceError> {
+    let mut sent = false;
+    let mut last_err = None;
+    for b in tx {
+        match b.inject(wire.clone()).await {
+            Ok(()) => sent = true,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if sent {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or(FaceError::Closed))
     }
 }
 
