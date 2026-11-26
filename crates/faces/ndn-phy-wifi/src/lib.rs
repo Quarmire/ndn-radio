@@ -704,6 +704,12 @@ impl Transport for WifiPhy {
         Some(self.mtu.load(Ordering::Relaxed))
     }
 
+    /// A channel frame is one injected frame, never fragmented: the radio's
+    /// own MTU (2,272 monitor, 1,450 legacy, 250 ESP-NOW).
+    fn side_frame_max(&self) -> usize {
+        self.mtu.load(Ordering::Relaxed)
+    }
+
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
         self.running().await.send_bytes(wire).await
     }

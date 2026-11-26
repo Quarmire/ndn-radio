@@ -104,11 +104,14 @@ pub trait WirelessPhy: Send + Sync + 'static {
     }
 
     /// Whether this phy can carry a **side frame** (`ndn_transport::side`: a frame whose first
-    /// octet is `SIDE_MARKER`, not an NDN packet) unchanged. Default `true`: a phy that sends what it
-    /// is given as one frame does. A phy whose framing rewrites or parses what it sends (NDNts BLE
-    /// framing reads a packet as TLV) overrides to `false`; `Radio` then refuses side frames.
+    /// octet is `SIDE_MARKER`, not an NDN packet) unchanged. Default `false`: a phy carries one
+    /// only because it says so, so a phy whose framing rewrites or parses what it sends (NDNts
+    /// BLE framing reads a packet as TLV) cannot take a side frame by forgetting to override.
+    /// A phy that sends what it is given as one frame overrides to `true`; `TransportPhy` answers
+    /// from its inner transport's `side_frame_max`. `Radio` refuses side frames unless every phy
+    /// it would send on carries them.
     fn carries_side(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -634,16 +637,21 @@ impl Transport for Radio {
     }
 
     /// Sent on the phys the policy picks for this frame, as `send_bytes` would (macrodiversity
-    /// included), with two refusals `send_bytes` has no need of: a frame is `NotCarried` when
-    /// the policy picks no phy or when any phy it picks cannot carry a side frame (a frame that
-    /// reached only some of its phys is not a frame sent), and `TooLarge` over the smallest
-    /// picked phy's MTU (the default `send_side` checks `send_mtu`, which this face does not have).
+    /// included), with refusals `send_bytes` has no need of: a frame is `NotCarried` when the
+    /// policy picks no phy or when any phy it picks cannot carry a side frame (a frame that
+    /// reached only some of its phys is not a frame sent), `Malformed` when it does not start
+    /// with the marker (an NDN packet never takes the side path, as on every face), and
+    /// `TooLarge` over the smallest picked phy's MTU (the default `send_side` checks
+    /// `side_frame_max`, which is the smallest MTU over every phy, not the picked ones).
     async fn send_side(&self, frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
         let sel = self.policy.select(&frame, &self.phys);
         let picked: SmallVec<[&Arc<dyn WirelessPhy>; 2]> =
             sel.iter().filter_map(|&i| self.phys.get(i)).collect();
         if picked.is_empty() || picked.iter().any(|p| !p.carries_side()) {
             return Err(SideRefused::NotCarried);
+        }
+        if frame.first() != Some(&ndn_transport::SIDE_MARKER) {
+            return Err(SideRefused::Malformed);
         }
         let max = picked.iter().map(|p| p.mtu()).min().unwrap_or(0);
         if frame.len() > max {

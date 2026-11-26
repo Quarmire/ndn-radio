@@ -75,6 +75,10 @@ impl WirelessPhy for LoopbackBearer {
     fn range_rank(&self) -> u8 {
         self.range_rank
     }
+    /// This bearer sends what it is given as chunks and reassembles them as is.
+    fn carries_side(&self) -> bool {
+        true
+    }
 
     async fn send(&self, wire: Bytes) -> Result<(), FaceError> {
         let obj = self.next_obj.fetch_add(1, Ordering::Relaxed);
@@ -691,4 +695,56 @@ async fn a_side_frame_fits_the_smallest_phy_or_is_refused() {
     );
     let none = tokio::time::timeout(std::time::Duration::from_millis(200), b.recv_bytes()).await;
     assert!(none.is_err(), "a refused frame reaches no phy");
+}
+
+/// Only a marked frame goes on the side path: an NDN packet or an empty frame is refused
+/// `Malformed`, whether or not it fits the smallest phy MTU, and nothing reaches any bus.
+#[tokio::test]
+async fn a_radio_refuses_a_side_frame_without_the_marker() {
+    use ndn_transport::{SideClass, SideRefused};
+
+    let bus = LoopbackBus::new();
+    let a = Radio::broadcast(
+        FaceId(1),
+        vec![LoopbackBearer::new(&bus, 200, PhyKind::Wifi, 1)],
+    );
+    let b = Radio::broadcast(
+        FaceId(2),
+        vec![LoopbackBearer::new(&bus, 200, PhyKind::Wifi, 1)],
+    );
+    let ndn = Bytes::from_static(&[0x05, 0x03, 0x07, 0x01, 0x41]);
+    for frame in [ndn, Bytes::new(), Bytes::from(vec![0x05; 200])] {
+        for class in [SideClass::Datagram, SideClass::Stream] {
+            assert_eq!(
+                a.send_side(frame.clone(), class).await,
+                Err(SideRefused::Malformed),
+                "{frame:02x?}"
+            );
+        }
+    }
+    let none = tokio::time::timeout(std::time::Duration::from_millis(200), b.recv_bytes()).await;
+    assert!(none.is_err(), "a refused frame reaches no phy");
+}
+
+/// A phy carries side frames only because it says so: one that does not override `carries_side`
+/// (`CapPhy`) makes its radio report a `side_frame_max` of 0 and refuse every frame `NotCarried`.
+#[tokio::test]
+async fn a_phy_that_does_not_opt_in_carries_no_side_frame() {
+    use ndn_transport::{SIDE_MARKER, SideClass, SideRefused};
+
+    let phy = Arc::new(CapPhy {
+        mcs: None,
+        prefixes: Mutex::new(vec![]),
+    });
+    assert!(!super::WirelessPhy::carries_side(&*phy));
+    let radio = Radio::broadcast(FaceId(1), vec![phy as Arc<dyn super::WirelessPhy>]);
+    assert_eq!(radio.side_frame_max(), 0);
+    for class in [SideClass::Datagram, SideClass::Stream] {
+        assert_eq!(
+            radio
+                .send_side(Bytes::from_static(&[SIDE_MARKER, 1, 2]), class)
+                .await,
+            Err(SideRefused::NotCarried)
+        );
+    }
 }

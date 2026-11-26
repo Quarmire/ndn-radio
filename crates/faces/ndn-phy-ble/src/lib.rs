@@ -313,27 +313,11 @@ impl Transport for BlePhy {
     }
 
     /// NDNLPv2 framing sends one advert per call as is, so a side frame that
-    /// fits the advert goes out unchanged. NDNts framing cannot carry one: the
-    /// peer's reassembler reads a leading octet as a fragment header and the rest
-    /// as TLV. A side frame is never fragmented.
-    async fn send_side(
-        &self,
-        frame: Bytes,
-        _class: ndn_transport::SideClass,
-    ) -> Result<(), ndn_transport::SideRefused> {
-        let max = ndn_transport::Transport::side_frame_max(self);
-        if matches!(self.framing, BleFraming::Ndnts) {
-            return Err(ndn_transport::SideRefused::NotCarried);
-        }
-        if frame.len() > max {
-            return Err(ndn_transport::SideRefused::TooLarge {
-                size: frame.len(),
-                max,
-            });
-        }
-        self.send_bytes(frame).await.map_err(Into::into)
-    }
-
+    /// fits the advert goes out unchanged (the default `send_side`: marker,
+    /// length, then `send_bytes`). NDNts framing cannot carry one: the peer's
+    /// reassembler reads a leading octet as a fragment header and the rest as
+    /// TLV, so it reports 0 and the default refuses every frame. A side frame
+    /// is never fragmented.
     fn side_frame_max(&self) -> usize {
         match self.framing {
             BleFraming::Ndnlpv2 => self.mtu,
@@ -569,6 +553,44 @@ mod tests {
         );
         let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
         assert!(none.is_err(), "the refused frame was not advertised");
+    }
+
+    /// Only a marked frame goes on the side path: an NDN packet or an empty frame
+    /// (marker missing) is refused `Malformed`, on the phy and through a `Radio`
+    /// over it, whether or not it fits one advert, and nothing is advertised.
+    #[tokio::test]
+    async fn a_ble_phy_refuses_a_side_frame_without_the_marker() {
+        use ndn_radio::{PhyKind, Radio, TransportPhy, WirelessPhy};
+        use ndn_transport::{SideClass, SideRefused};
+        let bus = LoopbackAdvBus::new();
+        let tx = BlePhy::new(FaceId(1), Arc::new(bus.endpoint(1, ADDR_A, -50)));
+        let rx = BlePhy::new(FaceId(2), Arc::new(bus.endpoint(2, ADDR_B, -55)));
+        let radio = Radio::broadcast(
+            FaceId(3),
+            vec![Arc::new(TransportPhy::new(
+                BlePhy::new(FaceId(4), Arc::new(bus.endpoint(4, ADDR_A, -50))),
+                PhyKind::Ble,
+                1,
+            )) as Arc<dyn WirelessPhy>],
+        );
+        let ndn = Bytes::from_static(&[0x05, 0x03, 0x07, 0x01, 0x41]);
+        for frame in [
+            ndn,
+            Bytes::new(),
+            Bytes::from(vec![0x05; tx.side_frame_max()]),
+        ] {
+            assert_eq!(
+                tx.send_side(frame.clone(), SideClass::Datagram).await,
+                Err(SideRefused::Malformed),
+                "{frame:02x?}"
+            );
+            assert_eq!(
+                radio.send_side(frame, SideClass::Stream).await,
+                Err(SideRefused::Malformed)
+            );
+        }
+        let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
+        assert!(none.is_err(), "no refused frame was advertised");
     }
 
     /// A `Radio` carries a side frame over NDNLPv2 BLE phys and refuses it, fail
