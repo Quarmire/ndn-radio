@@ -21,6 +21,8 @@ mac = ["dep:btleplug", "dep:futures"]
 
 [dependencies]
 ndn-transport    = { workspace = true }
+# The side lane: the bounded queue and writer behind `forward_side`, shared with `Radio`.
+ndn-radio        = { workspace = true }
 serialport       = { version = "4", optional = true, default-features = false }
 ndn-radio-drivers = { path = "../../../../ndn-radio-drivers", optional = true }
 btleplug         = { workspace = true, optional = true }
@@ -41,7 +43,6 @@ ndn-app = { workspace = true }
 ndn-engine = { workspace = true }
 tokio-util = { workspace = true }
 # For the wireless_c5 example: the unified WirelessFace over Wi-Fi + BLE from one C5 (shared mux).
-ndn-radio     = { path = "../ndn-radio" }
 ndn-phy-wifi = { path = "../ndn-phy-wifi" }
 # For wireless_c5_engine: the soft-prefix-reach forwarding strategy above the WirelessFace.
 ndn-strategy       = { workspace = true }

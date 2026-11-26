@@ -41,10 +41,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bytes::Bytes;
 use ndn_ble_framing::{BleFraming, PerSenderReassembler};
+use ndn_radio::{SideLane, SideLimits, SideStats, check_side};
 use ndn_signals_core::{LinkSignals, SignalStore};
 use ndn_transport::{
     Face, FaceAddr, FaceId, FaceKind, FacePersistency, LinkType, MtuError, PassthroughLinkService,
-    PersistencyError, Transport,
+    PersistencyError, SideClass, SideRefused, Transport,
 };
 // Part of the public `AdvBackend` surface (its methods return it), so external
 // backend implementors (e.g. the boltffi FFI adapter) can name it.
@@ -192,6 +193,9 @@ pub struct BlePhy {
     /// Broadcast NDNts reassembly, keyed by sender BD_ADDR (the 1-byte header
     /// carries no sender id). Unused in `Ndnlpv2` framing.
     reasm: Mutex<PerSenderReassembler<[u8; 6]>>,
+    /// The bounded queue and writer behind `forward_side`, and the send gate NDN packets take their
+    /// turn at. Its writer starts on the first `forward_side`.
+    lane: SideLane,
 }
 
 impl BlePhy {
@@ -206,6 +210,7 @@ impl BlePhy {
             framing: BleFraming::Ndnlpv2,
             signal_sink: None,
             reasm: Mutex::new(PerSenderReassembler::new()),
+            lane: SideLane::new(SideLimits::default()),
         }
     }
 
@@ -255,6 +260,17 @@ impl BlePhy {
         self
     }
 
+    /// Bound the side queue behind `forward_side` (default 64 frames and 128 KiB).
+    pub fn with_side_limits(self, limits: SideLimits) -> Self {
+        self.lane.set_limits(limits);
+        self
+    }
+
+    /// What the side queue holds and has done.
+    pub fn side_stats(&self) -> SideStats {
+        self.lane.stats()
+    }
+
     /// Receive one scanned frame, publishing its RSSI to the sink if wired.
     async fn recv_inner(&self) -> Result<ScannedFrame, FaceError> {
         let scanned = self.backend.next_scanned().await?;
@@ -297,19 +313,24 @@ impl Transport for BlePhy {
     }
 
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
-        match self.framing {
-            // NDNLPv2: the LpLinkService already framed/fragmented; each call is
-            // one advert.
-            BleFraming::Ndnlpv2 => self.backend.broadcast(wire).await,
-            // NDNts: this face fragments the whole packet into 1-byte-header
-            // adverts (paired with a passthrough link service).
-            BleFraming::Ndnts => {
-                for frag in BleFraming::Ndnts.frame(&wire, self.mtu, &mut 0) {
-                    self.backend.broadcast(frag).await?;
+        // One send at a time on the radio, taking turns with the side writer.
+        self.lane
+            .direct(async {
+                match self.framing {
+                    // NDNLPv2: the LpLinkService already framed/fragmented; each call is
+                    // one advert.
+                    BleFraming::Ndnlpv2 => self.backend.broadcast(wire).await,
+                    // NDNts: this face fragments the whole packet into 1-byte-header
+                    // adverts (paired with a passthrough link service).
+                    BleFraming::Ndnts => {
+                        for frag in BleFraming::Ndnts.frame(&wire, self.mtu, &mut 0) {
+                            self.backend.broadcast(frag).await?;
+                        }
+                        Ok(())
+                    }
                 }
-                Ok(())
-            }
-        }
+            })
+            .await
     }
 
     /// NDNLPv2 framing sends one advert per call as is, so a side frame that
@@ -323,6 +344,25 @@ impl Transport for BlePhy {
             BleFraming::Ndnlpv2 => self.mtu,
             BleFraming::Ndnts => 0,
         }
+    }
+
+    /// The non-blocking side send: the frame is queued for this face's writer task, which advertises it
+    /// unchanged. Refusals are `check_side`'s, then `Full` when the queue (64 frames, 128 KiB unless
+    /// [`BlePhy::with_side_limits`] says otherwise) has no room. An advert has no stream, so the stream
+    /// class is `NotCarried`; an NDNts-framed face reports a `side_frame_max` of 0 and is `NotCarried`
+    /// for both. NDN packets are not queued behind side frames (see `ndn_radio::SideLane`). The
+    /// writer starts on the first call, so it needs a Tokio runtime then, and stops when the face is
+    /// dropped.
+    fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        check_side(&frame, class, self.side_frame_max())?;
+        if !self.lane.is_started() {
+            let backend = Arc::clone(&self.backend);
+            self.lane.start(move |advert| {
+                let backend = Arc::clone(&backend);
+                async move { backend.broadcast(advert).await }
+            })?;
+        }
+        SideLane::try_push_all(&[&self.lane], &frame)
     }
 
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
@@ -639,5 +679,220 @@ mod tests {
         );
         let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
         assert!(none.is_err(), "no phy sent a refused frame");
+    }
+
+    /// A backend that records each advert when its `broadcast` starts and holds it until the test
+    /// grants a step, so the writer's order and pace are observable without a clock.
+    struct HoldBackend {
+        sent: Mutex<Vec<Bytes>>,
+        steps: tokio::sync::Semaphore,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HoldBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                sent: Mutex::new(Vec::new()),
+                steps: tokio::sync::Semaphore::new(0),
+                in_flight: Default::default(),
+                max_in_flight: Default::default(),
+            })
+        }
+        fn sent(&self) -> Vec<Bytes> {
+            self.sent.lock().unwrap().clone()
+        }
+        async fn started(&self, n: usize) {
+            for _ in 0..2000 {
+                if self.sent().len() >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!(
+                "the backend started {} adverts, wanted {n}",
+                self.sent().len()
+            );
+        }
+    }
+
+    #[async_trait]
+    impl AdvBackend for HoldBackend {
+        async fn broadcast(&self, frame: Bytes) -> Result<(), FaceError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.sent.lock().unwrap().push(frame);
+            let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, SeqCst);
+            self.steps.acquire().await.unwrap().forget();
+            self.in_flight.fetch_sub(1, SeqCst);
+            Ok(())
+        }
+        async fn next_scanned(&self) -> Result<ScannedFrame, FaceError> {
+            std::future::pending().await
+        }
+    }
+
+    fn marked(tag: u8, len: usize) -> Bytes {
+        let mut v = vec![tag; len.max(2)];
+        v[0] = ndn_transport::SIDE_MARKER;
+        Bytes::from(v)
+    }
+
+    /// `forward_side` never waits: a queue with no room refuses `Full` from a plain `fn` (the writer gets
+    /// no turn), and a slot opens only when the writer takes a frame.
+    #[tokio::test]
+    async fn forward_side_refuses_full_at_once_and_never_awaits() {
+        use ndn_radio::SideLimits;
+        use ndn_transport::{SideClass, SideRefused};
+        let backend = HoldBackend::new();
+        let phy = BlePhy::new(FaceId(1), backend.clone()).with_side_limits(SideLimits {
+            frames: 2,
+            octets: 1 << 20,
+        });
+        phy.forward_side(marked(0, 10), SideClass::Datagram)
+            .unwrap();
+        phy.forward_side(marked(1, 10), SideClass::Datagram)
+            .unwrap();
+        assert_eq!(
+            phy.forward_side(marked(2, 10), SideClass::Datagram),
+            Err(SideRefused::Full)
+        );
+        assert!(
+            backend.sent().is_empty(),
+            "the refusal gave the writer no turn"
+        );
+
+        backend.started(1).await;
+        phy.forward_side(marked(2, 10), SideClass::Datagram)
+            .unwrap();
+        assert_eq!(
+            phy.forward_side(marked(3, 10), SideClass::Datagram),
+            Err(SideRefused::Full)
+        );
+        assert_eq!(phy.side_stats().refused_full, 2);
+    }
+
+    /// Side frames reach the air one advert each, unchanged and in the order they were queued.
+    #[tokio::test]
+    async fn forward_side_frames_leave_in_order() {
+        use ndn_transport::SideClass;
+        let bus = LoopbackAdvBus::new();
+        let tx = BlePhy::new(FaceId(1), Arc::new(bus.endpoint(1, ADDR_A, -50)));
+        let rx = BlePhy::new(FaceId(2), Arc::new(bus.endpoint(2, ADDR_B, -55)));
+        let frames: Vec<Bytes> = (0..20).map(|i| marked(i, 5 + i as usize)).collect();
+        for f in &frames {
+            tx.forward_side(f.clone(), SideClass::Datagram).unwrap();
+        }
+        for want in &frames {
+            let got = tokio::time::timeout(Duration::from_millis(500), rx.recv_bytes())
+                .await
+                .expect("rx hears the advert")
+                .unwrap();
+            assert_eq!(&got, want);
+        }
+    }
+
+    /// A channel flood does not starve an NDN packet: it leaves right after the advert in flight, not
+    /// behind the queue, and the phy never has two sends under way.
+    #[tokio::test]
+    async fn ndn_packets_are_not_starved_by_a_channel_flood_on_ble() {
+        use ndn_transport::SideClass;
+        let backend = HoldBackend::new();
+        let phy = Arc::new(BlePhy::new(FaceId(1), backend.clone()));
+        for i in 0..8 {
+            phy.forward_side(marked(i, 10), SideClass::Datagram)
+                .unwrap();
+        }
+        backend.started(1).await;
+        let sender = {
+            let phy = phy.clone();
+            tokio::spawn(async move {
+                phy.send_bytes(Bytes::from_static(&[0x05, 0x01, 0xAA]))
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        backend.steps.add_permits(100);
+        sender.await.unwrap().unwrap();
+        backend.started(9).await;
+        let order: Vec<u8> = backend.sent().iter().map(|f| f[0]).collect();
+        assert_eq!(
+            order.iter().position(|&b| b == 0x05),
+            Some(1),
+            "the NDN packet followed the advert in flight: {order:02x?}"
+        );
+        assert_eq!(
+            backend
+                .max_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one writer at a time"
+        );
+    }
+
+    /// An NDNts-framed face carries no side frame and queues none; the stream class is `NotCarried` on
+    /// every BLE face (an advert has no stream); an NDN packet is `Malformed` and an advert-sized
+    /// limit is `TooLarge`. Nothing is advertised in any case.
+    #[tokio::test]
+    async fn forward_side_refuses_with_its_reason_and_advertises_nothing() {
+        use ndn_transport::{SideClass, SideRefused};
+        let bus = LoopbackAdvBus::new();
+        let rx = BlePhy::new(FaceId(9), Arc::new(bus.endpoint(9, ADDR_B, -55)));
+        let lpv2 = BlePhy::new(FaceId(1), Arc::new(bus.endpoint(1, ADDR_A, -50)));
+        let ts = BlePhy::new(FaceId(2), Arc::new(bus.endpoint(2, ADDR_A, -50))).ndnts_framing();
+
+        for class in [SideClass::Datagram, SideClass::Stream] {
+            assert_eq!(
+                ts.forward_side(marked(1, 10), class),
+                Err(SideRefused::NotCarried)
+            );
+        }
+        assert_eq!(
+            lpv2.forward_side(marked(1, 10), SideClass::Stream),
+            Err(SideRefused::NotCarried)
+        );
+        assert_eq!(
+            lpv2.forward_side(Bytes::from_static(&[0x05, 0x01, 0x41]), SideClass::Datagram),
+            Err(SideRefused::Malformed)
+        );
+        let max = lpv2.side_frame_max();
+        assert_eq!(
+            lpv2.forward_side(marked(1, max + 1), SideClass::Datagram),
+            Err(SideRefused::TooLarge { size: max + 1, max })
+        );
+        let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
+        assert!(none.is_err(), "no refused frame was advertised");
+        assert_eq!(lpv2.side_stats().queued_frames, 0);
+    }
+
+    /// Through a `Radio`, an NDNts-framed phy among those picked refuses the non-blocking path for the
+    /// whole face, and the NDNLPv2 phy beside it advertises nothing.
+    #[tokio::test]
+    async fn a_radio_refuses_forward_side_when_a_picked_ble_phy_frames_ndnts() {
+        use ndn_radio::{PhyKind, Radio, TransportPhy, WirelessPhy};
+        use ndn_transport::{SideClass, SideRefused};
+        let bus = LoopbackAdvBus::new();
+        let rx = BlePhy::new(FaceId(9), Arc::new(bus.endpoint(9, ADDR_B, -55)));
+        let phy = |id: u64, ndnts: bool| -> Arc<dyn WirelessPhy> {
+            let ble = BlePhy::new(FaceId(id), Arc::new(bus.endpoint(id, ADDR_A, -50)));
+            let ble = if ndnts { ble.ndnts_framing() } else { ble };
+            Arc::new(TransportPhy::new(ble, PhyKind::Ble, 3))
+        };
+        let mixed = Radio::broadcast(FaceId(10), vec![phy(3, false), phy(4, true)]);
+        assert_eq!(
+            mixed.forward_side(marked(1, 10), SideClass::Datagram),
+            Err(SideRefused::NotCarried)
+        );
+        let lpv2 = Radio::broadcast(FaceId(11), vec![phy(5, false)]);
+        lpv2.forward_side(marked(2, 10), SideClass::Datagram)
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(300), rx.recv_bytes())
+            .await
+            .expect("rx hears the advert")
+            .unwrap();
+        assert_eq!(got, marked(2, 10));
+        let none = tokio::time::timeout(Duration::from_millis(100), rx.recv_bytes()).await;
+        assert!(none.is_err(), "the mixed radio advertised nothing");
     }
 }
