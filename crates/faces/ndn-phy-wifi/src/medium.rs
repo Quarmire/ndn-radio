@@ -2261,6 +2261,11 @@ impl Transport for RunningMedium {
         SideLane::try_push_all(&[&self.lane], &frame)
     }
 
+    /// Whether the writer's queue has room for a frame: what `forward_side` reads first.
+    fn side_room(&self, class: SideClass) -> bool {
+        class != SideClass::Datagram || self.lane.has_room()
+    }
+
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         self.recv_bytes_with_meta().await.map(|(b, _, _)| b)
     }

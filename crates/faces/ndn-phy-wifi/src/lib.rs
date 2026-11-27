@@ -742,6 +742,14 @@ impl Transport for WifiPhy {
         }
     }
 
+    /// Whether the running medium's side queue has room; a face with no medium yet refuses
+    /// another way (`Io`), so it has no queue to wait for.
+    fn side_room(&self, class: SideClass) -> bool {
+        self.running
+            .get()
+            .is_none_or(|medium| Transport::side_room(medium, class))
+    }
+
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
         self.running().await.send_bytes(wire).await
     }

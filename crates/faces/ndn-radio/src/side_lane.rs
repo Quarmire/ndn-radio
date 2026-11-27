@@ -156,6 +156,15 @@ impl SideLane {
         self.writer.lock().unwrap().is_some()
     }
 
+    /// Whether [`try_push_all`](Self::try_push_all) would find room here for a frame: fewer frames
+    /// queued than the frame bound and fewer octets than the octet bound (a frame that would
+    /// cross the octet bound is refused `Full` all the same, so this is a hint, as room is not
+    /// reserved). The read the queue makes first, without the frame.
+    pub fn has_room(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.frames.len() < state.limits.frames && state.octets < state.limits.octets
+    }
+
     /// Start the writer: one task that sends the queued frames, in order, one at a time through
     /// `send`, each under the phy's gate. A send error drops that frame and is counted. Does nothing if
     /// a writer already runs. Refused when there is no Tokio runtime to run it on.

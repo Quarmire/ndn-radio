@@ -96,6 +96,10 @@ async fn a_full_queue_refuses_at_once_without_awaiting() {
         octets: 1 << 20,
     });
     start(&face).await;
+    assert!(
+        face.side_room(SideClass::Datagram),
+        "an empty queue has room"
+    );
     face.forward_side(marked(0, 10), SideClass::Datagram)
         .unwrap();
     face.forward_side(marked(1, 10), SideClass::Datagram)
@@ -103,6 +107,10 @@ async fn a_full_queue_refuses_at_once_without_awaiting() {
     assert_eq!(
         face.forward_side(marked(2, 10), SideClass::Datagram),
         Err(SideRefused::Full)
+    );
+    assert!(
+        !face.side_room(SideClass::Datagram),
+        "a full queue has no room"
     );
     assert!(io.sent().is_empty(), "the refusal gave the writer no turn");
 

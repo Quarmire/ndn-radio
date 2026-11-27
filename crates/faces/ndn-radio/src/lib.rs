@@ -738,6 +738,13 @@ impl Transport for Radio {
         Ok(())
     }
 
+    /// Whether every phy's side queue has room: the policy picks the phys by the frame, which
+    /// this read has not got, so a frame that would go to one phy waits for all (held back, not
+    /// lost).
+    fn side_room(&self, class: SideClass) -> bool {
+        class != SideClass::Datagram || self.lanes.iter().all(SideLane::has_room)
+    }
+
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
         // §5: stamp this node's capability onto the Interests it sends (hop-local link field; floor and
         // non-Interest/non-LP wires are left unchanged by the splice).

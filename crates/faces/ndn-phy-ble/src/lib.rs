@@ -365,6 +365,11 @@ impl Transport for BlePhy {
         SideLane::try_push_all(&[&self.lane], &frame)
     }
 
+    /// Whether the writer's queue has room for a frame: what `forward_side` reads first.
+    fn side_room(&self, class: SideClass) -> bool {
+        class != SideClass::Datagram || self.lane.has_room()
+    }
+
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         self.recv_bytes_with_addr().await.map(|(b, _)| b)
     }
@@ -749,6 +754,10 @@ mod tests {
             frames: 2,
             octets: 1 << 20,
         });
+        assert!(
+            phy.side_room(SideClass::Datagram),
+            "an empty queue has room"
+        );
         phy.forward_side(marked(0, 10), SideClass::Datagram)
             .unwrap();
         phy.forward_side(marked(1, 10), SideClass::Datagram)
@@ -756,6 +765,10 @@ mod tests {
         assert_eq!(
             phy.forward_side(marked(2, 10), SideClass::Datagram),
             Err(SideRefused::Full)
+        );
+        assert!(
+            !phy.side_room(SideClass::Datagram),
+            "a full queue has no room"
         );
         assert!(
             backend.sent().is_empty(),
