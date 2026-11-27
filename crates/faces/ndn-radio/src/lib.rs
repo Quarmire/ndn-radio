@@ -738,11 +738,29 @@ impl Transport for Radio {
         Ok(())
     }
 
-    /// Whether every phy's side queue has room: the policy picks the phys by the frame, which
-    /// this read has not got, so a frame that would go to one phy waits for all (held back, not
-    /// lost).
+    /// Whether every phy's side queue has room, for a frame that goes to every phy: this read
+    /// has no frame, and the policy picks the phys by the frame, so it answers for the frame
+    /// that waits for the most (a lane that is full, or whose phy never drains, says no). A
+    /// sender that holds a frame asks [`side_room_for`](Transport::side_room_for), which judges
+    /// the lanes of the phys the policy picks for that frame.
     fn side_room(&self, class: SideClass) -> bool {
         class != SideClass::Datagram || self.lanes.iter().all(SideLane::has_room)
+    }
+
+    /// Whether `forward_side` would not refuse this `frame` `Full`: the lanes of the phys the
+    /// policy picks for it each have room for it (a lane the frame does not go to, however full or
+    /// stuck, is no concern of it), the read `forward_side` makes first. A frame it would
+    /// refuse for another reason (no phy picked, a phy that cannot carry it, over the MTU) is
+    /// not one that waits for room: `true`.
+    fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool {
+        if class != SideClass::Datagram {
+            return true;
+        }
+        let picked = self.picked_for_side(frame);
+        check_side(frame, class, self.picked_side_max(&picked)).is_err()
+            || picked
+                .iter()
+                .all(|&i| self.lanes[i].has_room_for(frame.len()))
     }
 
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {

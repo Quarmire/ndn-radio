@@ -165,6 +165,16 @@ impl SideLane {
         state.frames.len() < state.limits.frames && state.octets < state.limits.octets
     }
 
+    /// Whether [`try_push_all`](Self::try_push_all) would not refuse a frame of `len` octets
+    /// `Full` here: the frame bound and the octet bound, with the frame's own octets counted
+    /// (what [`has_room`](Self::has_room) leaves out). A frame that could never fit is refused
+    /// `TooLarge`, not `Full`, and waiting does not help it: `true`. Still a hint, as room is not
+    /// reserved.
+    pub fn has_room_for(&self, len: usize) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.admit(len) != Err(SideRefused::Full)
+    }
+
     /// Start the writer: one task that sends the queued frames, in order, one at a time through
     /// `send`, each under the phy's gate. A send error drops that frame and is counted. Does nothing if
     /// a writer already runs. Refused when there is no Tokio runtime to run it on.

@@ -412,3 +412,89 @@ async fn a_failed_phy_send_is_counted_and_the_writer_goes_on() {
     assert_eq!((stats.sent, stats.send_errors), (1, 1));
     assert_eq!(phy.sent.lock().unwrap().len(), 2);
 }
+
+/// A policy that sends a frame on the phy its second octet names, as a reach-class policy that
+/// picks one phy for a class of frames does.
+struct ByTag;
+
+impl PhyPolicy for ByTag {
+    fn select(&self, wire: &[u8], _phys: &[Arc<dyn WirelessPhy>]) -> SmallVec<[usize; 2]> {
+        SmallVec::from_slice(&[usize::from(wire[1])])
+    }
+}
+
+/// Room is judged for the frame, on the lanes of the phys the policy picks for it: a lane that is
+/// full (a phy that never drains) says no to a frame for it and nothing to a frame for the other
+/// phy, which `forward_side` takes. Without the frame the answer is the cautious one, every lane.
+/// A face that said no for every frame while any lane was full held back, for good, the datagrams
+/// of a node whose route's only sink it was, though they went to a phy with room.
+#[tokio::test]
+async fn room_is_judged_on_the_lanes_of_the_phys_the_policy_picks_for_the_frame() {
+    let (stuck, live) = (
+        StepPhy::new(200, true, true),
+        StepPhy::new(200, true, false),
+    );
+    let radio = Radio::new(
+        FaceId(1),
+        vec![stuck.clone() as Arc<dyn WirelessPhy>, live.clone()],
+        Arc::new(ByTag),
+    )
+    .with_side_limits(SideLimits {
+        frames: 2,
+        octets: 1 << 20,
+    });
+    // The stuck phy's lane fills (two frames; nothing was awaited, so its writer has not run).
+    let mut pushed = 0;
+    while radio
+        .forward_side(marked(0, 10), SideClass::Datagram)
+        .is_ok()
+    {
+        pushed += 1;
+        assert!(pushed < 10, "the lane never filled");
+    }
+    let (to_stuck, to_live) = (marked(0, 10), marked(1, 10));
+    assert!(
+        !radio.side_room(SideClass::Datagram),
+        "without a frame, a full lane says no"
+    );
+    assert!(
+        !radio.side_room_for(&to_stuck, SideClass::Datagram),
+        "a frame for the full lane waits"
+    );
+    assert!(
+        radio.side_room_for(&to_live, SideClass::Datagram),
+        "a frame for the phy with room does not wait for the lane it does not go to"
+    );
+    radio
+        .forward_side(to_live.clone(), SideClass::Datagram)
+        .expect("what room_for said room for is taken");
+    assert_eq!(
+        radio.forward_side(to_stuck, SideClass::Datagram),
+        Err(SideRefused::Full)
+    );
+    // A frame that is refused for another reason than room is not one that waits for it.
+    assert!(radio.side_room_for(&marked(1, 5_000), SideClass::Datagram));
+}
+
+/// The frame's own octets count: a lane under its octet bound with a frame in it has no room for
+/// a frame that would cross the bound, which `forward_side` refuses `Full`, and the hint says so
+/// (the read without the frame could not).
+#[tokio::test]
+async fn room_counts_the_octets_of_the_frame() {
+    let phy = StepPhy::new(200, true, true);
+    let radio = radio(&[&phy]).with_side_limits(SideLimits {
+        frames: 8,
+        octets: 100,
+    });
+    radio
+        .forward_side(marked(1, 60), SideClass::Datagram)
+        .unwrap();
+    assert!(radio.side_room(SideClass::Datagram), "60 of 100 octets");
+    let frame = marked(1, 60);
+    assert!(!radio.side_room_for(&frame, SideClass::Datagram));
+    assert_eq!(
+        radio.forward_side(frame, SideClass::Datagram),
+        Err(SideRefused::Full)
+    );
+    assert!(radio.side_room_for(&marked(1, 40), SideClass::Datagram));
+}
