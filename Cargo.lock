@@ -1759,6 +1759,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "web-time",
+ "zeroize",
 ]
 
 [[package]]
