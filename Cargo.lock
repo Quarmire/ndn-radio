@@ -1497,6 +1497,7 @@ dependencies = [
  "hkdf 0.13.0",
  "libc",
  "ndn-packet",
+ "ndn-refusal",
  "ndn-security",
  "ndn-tlv",
  "ndn-trust-envelope",
@@ -1967,6 +1968,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-refusal"
+version = "0.1.0"
+
+[[package]]
 name = "ndn-rpc"
 version = "0.1.0"
 dependencies = [
@@ -2009,6 +2014,7 @@ dependencies = [
  "libc",
  "ndn-crypto-core",
  "ndn-packet",
+ "ndn-refusal",
  "ndn-tlv",
  "p256",
  "pbkdf2",
