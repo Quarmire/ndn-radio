@@ -242,7 +242,9 @@ impl BlePhy {
     pub fn into_face(self) -> Face {
         match self.framing {
             BleFraming::Ndnlpv2 => Face::from_transport(self),
-            BleFraming::Ndnts => Face::new(Arc::new(self), Arc::new(PassthroughLinkService)),
+            BleFraming::Ndnts => {
+                Face::new(Arc::new(self), Arc::new(PassthroughLinkService::default()))
+            }
         }
     }
 
