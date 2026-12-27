@@ -1,0 +1,6 @@
+# Pinned dev/CI toolchain, the same as ndn-rs, ndn-ext and ndn-fwd: the version
+# every contributor and CI job builds with. Bump it with theirs, deliberately:
+# it changes what rustfmt/clippy enforce.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]
