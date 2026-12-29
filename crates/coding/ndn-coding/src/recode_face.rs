@@ -786,11 +786,13 @@ mod tests {
 
         // Recoder certificate (Data named by the key, content = pubkey) signed
         // by the anchor — the intermediate the chain walks through.
-        let cert_wire = DataBuilder::new(key_name.clone(), &recoder_pk).sign_sync(
-            ndn_packet::SignatureType::SignatureEd25519,
-            Some(&anchor_name),
-            |region| anchor.sign_sync(region).expect("anchor signs cert"),
-        );
+        let cert_wire = DataBuilder::new(key_name.clone(), &recoder_pk)
+            .content_type(ndn_packet::meta_info::ContentType::Key)
+            .sign_sync(
+                ndn_packet::SignatureType::SignatureEd25519,
+                Some(&anchor_name),
+                |region| anchor.sign_sync(region).expect("anchor signs cert"),
+            );
         let cert = Certificate::decode(&Data::decode(cert_wire).unwrap()).unwrap();
 
         // The recoder mints a coded Data signed by its key.
