@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/ndn-rs
-          ref: de4d1950125fa66dfb367810fd92e267632725a7 # pinned sibling; bump deliberately
+          ref: daa4c1d29b549a91e36c365627569798a8de1c85 # pinned sibling; bump deliberately
           path: ndn-rs
       - uses: actions/checkout@v4
         with:
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/ndn-ext
-          ref: 63eb36e4fb3f30e0d7a78137cbfac13f3c859641 # pinned sibling; bump deliberately
+          ref: f4bab11ef7799022c4712cea6bf57629566b315b # pinned sibling; bump deliberately
           path: ndn-ext
       # libdbus: --all-features builds the BLE backend (btleplug → dbus on Linux).
       - name: Install system dependencies (libusb, libdbus)
@@ -79,7 +79,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/ndn-rs
-          ref: de4d1950125fa66dfb367810fd92e267632725a7 # pinned sibling; bump deliberately
+          ref: daa4c1d29b549a91e36c365627569798a8de1c85 # pinned sibling; bump deliberately
           path: ndn-rs
       - uses: actions/checkout@v4
         with:
@@ -89,7 +89,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/ndn-ext
-          ref: 63eb36e4fb3f30e0d7a78137cbfac13f3c859641 # pinned sibling; bump deliberately
+          ref: f4bab11ef7799022c4712cea6bf57629566b315b # pinned sibling; bump deliberately
           path: ndn-ext
       - name: Install system dependencies (libusb)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libusb-1.0-0-dev pkg-config
